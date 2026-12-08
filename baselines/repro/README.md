@@ -93,3 +93,16 @@ cd /root/lixuanlin/project1/baseline/Qilin
 tmux new-session -d -s qilin234-qwen-ranges \
   'cd /root/lixuanlin/project1/baseline/Qilin/baselines && python3 -u repro/fetch_qwen_ranges.py /root/lixuanlin/models/qilin-official/Qwen2-VL-7B-Instruct --workers 8 > /root/lixuanlin/project1/runs/qilin-234/setup/qwen-ranges.log 2>&1'
 ```
+
+## 2026-12-08 运行记录
+
+- 18:27 启动 `qilin-baselines-234`，run ID `v100-20261208`。Search 和 Rec 的
+  Cross、DPR、DCN 冒烟均留有 `STAGE_OK`，每个阶段完成两次真实参数更新，并核对了两条请求的全部候选。
+- 首次 Rec DPR 冒烟在评测中因重复包裹 batch 失败。提交 `8527fe3` 修复后，用同一 run ID 续跑并通过，
+  原失败尝试保留在运行目录。18:39 用 `staggered` 窗口续跑，从通过的冒烟阶段之后继续。
+- Search Cross 正式任务已进入训练。7B 公开基座仍由镜像后台下载，完整校验结束后由队列启动 Search 和 Rec VLM 冒烟。
+- 实际会话 `qilin-baselines-234:staggered`，入口为
+  `bash repro/queue.sh v100-20261208 all`。范围续传日志为 `setup/qwen-ranges.log`。
+  曾以单分片试验 Xet 加速并停止该试验，未用它发布权重。
+- 用已发布的 7B tokenizer 和 processor 预检查了两场景训练、评测各一条真实请求的图像 patch 数与占位符数量。
+  Transformers 4.57.3 在此环境默认使用 fast image processor，版本差异可能影响与作者分数的逐位对照。
