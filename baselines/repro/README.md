@@ -78,3 +78,15 @@ qrels 的行号。此前对“直接跑会因 ID 不同产生全零指标”的�
 - VLM 以 FP16 加载 4-bit 权重，按真实图像 patch 数切分评测批次，每次给 GPU 2 条候选。
 - `run.py` 调用官方模型、数据处理器、单步训练及评测器，另外控制可结束的训练轮数、
   明确禁用测试集择优、验证覆盖和保存运行参数。生成的 YAML 和权重存于运行目录。
+
+## 服务器下载续传
+
+普通镜像下载吞吐不足时，通过 `qilin234-qwen-ranges` tmux 会话用
+ModelScope 的 HTTP Range 并发续传。先复用现有镜像 partial 的完整块，
+最终逐一核对五个分片与 Hugging Face 固定 revision 的 SHA-256，一致才发布权重。
+
+```bash
+cd /root/lixuanlin/project1/baseline/Qilin
+tmux new-session -d -s qilin234-qwen-ranges \
+  'cd /root/lixuanlin/project1/baseline/Qilin/baselines && python3 -u repro/fetch_qwen_ranges.py /root/lixuanlin/models/qilin-official/Qwen2-VL-7B-Instruct --workers 48 > /root/lixuanlin/project1/runs/qilin-234/setup/qwen-ranges.log 2>&1'
+```
