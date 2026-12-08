@@ -102,6 +102,10 @@ vision_smoke() {
 
 if [[ $mode != full ]]; then
     text_smoke
+    if [[ $mode == all && ! -s "$models/Qwen2-VL-7B-Instruct/.repro-ready" ]]; then
+        echo "VLM download is pending; use the GPU for the verified Search cross-encoder"
+        train cross-search search cross
+    fi
     vision_smoke
     touch "$work/smoke-complete"
 fi

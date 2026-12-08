@@ -20,7 +20,9 @@ tmux new-session -d -s qilin-baselines-234   'cd /root/lixuanlin/project1/baseli
 ```
 
 `all` 先逐场景验证 Cross、上游 DPR、DCN、VLM-7B，再按 Cross → VLM-7B →
-DPR/向量/DCN 的顺序执行正式任务。每个阶段退出成功并生成 `complete` 后才继续。
+DPR/向量/DCN 的顺序执行正式任务。如果两场景文本冒烟已通过、7B 下载仍在进行，
+队列会先正式训练 Search Cross，避免下载时 V100 闲置。随后恢复 VLM 冒烟，已完成的
+Search Cross 会跳过。每个阶段退出成功并生成 `complete` 后才继续。
 同一个 run ID 重跑会复用通过阶段、保留失败尝试目录。运行日志会记录提交号和准确命令。
 用 `smoke` 或 `full` 可以只运行对应阶段。
 
