@@ -84,10 +84,10 @@ qrels 的行号。此前对“直接跑会因 ID 不同产生全零指标”的�
 
 普通镜像下载吞吐不足时，通过 `qilin234-qwen-ranges` tmux 会话用
 ModelScope 的 HTTP Range 并发续传。先复用现有镜像 partial 的完整块，
-最终逐一核对五个分片与 Hugging Face 固定 revision 的 SHA-256，一致才发布权重。
+切分为 2 MiB 区间，超时后从该区间已收到的位置续传。最终逐一核对五个分片与 Hugging Face 固定 revision 的 SHA-256，一致才发布权重。
 
 ```bash
 cd /root/lixuanlin/project1/baseline/Qilin
 tmux new-session -d -s qilin234-qwen-ranges \
-  'cd /root/lixuanlin/project1/baseline/Qilin/baselines && python3 -u repro/fetch_qwen_ranges.py /root/lixuanlin/models/qilin-official/Qwen2-VL-7B-Instruct --workers 48 > /root/lixuanlin/project1/runs/qilin-234/setup/qwen-ranges.log 2>&1'
+  'cd /root/lixuanlin/project1/baseline/Qilin/baselines && python3 -u repro/fetch_qwen_ranges.py /root/lixuanlin/models/qilin-official/Qwen2-VL-7B-Instruct --workers 8 > /root/lixuanlin/project1/runs/qilin-234/setup/qwen-ranges.log 2>&1'
 ```

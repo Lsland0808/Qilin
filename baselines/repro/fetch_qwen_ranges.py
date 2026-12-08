@@ -15,7 +15,7 @@ REPO = "Qwen/Qwen2-VL-7B-Instruct"
 REVISION = "eed13092ef92e448dd6875b2a00151bd3f7db0ac"
 HF = "https://hf-mirror.com"
 MODELSCOPE = "https://www.modelscope.cn"
-CHUNK = 8 << 20
+CHUNK = 2 << 20
 
 
 def digest(path):
@@ -35,23 +35,29 @@ def download_range(file, start, stop, size, name):
         f"{MODELSCOPE}/models/{REPO}/resolve/master/{name}",
         f"{HF}/{REPO}/resolve/{REVISION}/{name}",
     ]
-    for attempt in range(6):
+    position = start
+    for attempt in range(8):
         with tempfile.NamedTemporaryFile() as headers:
             response = subprocess.run(
-                ["curl", "-fLsS", "--max-time", "120", "-D", headers.name,
-                 "-r", f"{start}-{stop - 1}", sources[(attempt // 2) % 2]],
+                ["curl", "-fLsS", "--max-time", "45", "-D", headers.name,
+                 "-r", f"{position}-{stop - 1}", sources[attempt % len(sources)]],
                 capture_output=True,
             )
             ranges = re.findall(
                 r"^content-range: bytes (\d+)-(\d+)/(\d+)\s*$",
                 Path(headers.name).read_text(errors="replace"), re.I | re.M,
             )
-        if (response.returncode == 0 and len(response.stdout) == stop - start and ranges
-                and tuple(map(int, ranges[-1])) == (start, stop - 1, size)):
-            if os.pwrite(file, response.stdout, start) != stop - start:
-                raise IOError(f"Short write at {name}:{start}")
+        if not ranges or tuple(map(int, ranges[-1])) != (position, stop - 1, size):
+            continue
+        count = len(response.stdout)
+        if count == 0 or count > stop - position:
+            continue
+        if os.pwrite(file, response.stdout, position) != count:
+            raise IOError(f"Short write at {name}:{position}")
+        position += count
+        if position == stop:
             return
-    raise RuntimeError(f"Could not fetch {name} at {start}:{stop}")
+    raise RuntimeError(f"Could not fetch {name} at {position}:{stop}")
 
 
 def resume_prefix(output, target, checksum, size):
@@ -109,7 +115,7 @@ def fetch_weight(executor, output, scratch, entry):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("output", type=Path)
-    parser.add_argument("--workers", type=int, default=32)
+    parser.add_argument("--workers", type=int, default=8)
     args = parser.parse_args()
     model_tree = json.loads(http(f"{HF}/api/models/{REPO}/tree/{REVISION}"))
     weights = sorted((f for f in model_tree if f["path"].endswith(".safetensors")), key=lambda f: f["path"])
