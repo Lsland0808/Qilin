@@ -350,7 +350,9 @@ class VLMCrossEncoderModel(torch.nn.Module):
         self.model = AutoModelForImageTextToText.from_pretrained(
             self.model_config['model_name_or_path'],
             trust_remote_code=True,
-            load_in_4bit=self.model_config['load_in_4bit']
+            load_in_4bit=self.model_config['load_in_4bit'],
+            dtype=torch.float16,
+            device_map={"": torch.cuda.current_device()},
         )
         if self.model_config['gradient_checkpointing']:
             self.model.gradient_checkpointing_enable()
@@ -358,7 +360,7 @@ class VLMCrossEncoderModel(torch.nn.Module):
         if self.model_config['user_lora']:
             self._setup_lora(self.model)
         
-        self.classifier = torch.nn.Linear(self.model.config.hidden_size, 1)
+        self.classifier = torch.nn.Linear(self.model.config.get_text_config().hidden_size, 1)
         
         classifier_path = os.path.join(self.model_config['lora_checkpoint_dir'], 'classifier.pt')
         if os.path.exists(classifier_path):

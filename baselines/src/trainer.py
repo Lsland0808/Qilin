@@ -7,7 +7,6 @@ import os
 import torch
 from transformers import AutoTokenizer, AutoModelForCausalLM, AutoConfig, AutoModel
 import torch_optimizer as optim
-from deepspeed.ops.adam import DeepSpeedCPUAdam, FusedAdam
 from torch.optim.lr_scheduler import CosineAnnealingLR, LinearLR
 from peft import LoraConfig, get_peft_model, PeftModel, TaskType
 import datetime
@@ -18,7 +17,12 @@ import time
 from glob import glob
 from model_factory import *
 
-optimizer_class = {"AdamW": FusedAdam, "Lamb": optim.Lamb, "DeepSpeedCPUAdam": DeepSpeedCPUAdam}
+def deepspeed_cpu_adam(*args, **kwargs):
+    from deepspeed.ops.adam import DeepSpeedCPUAdam
+    return DeepSpeedCPUAdam(*args, **kwargs)
+
+
+optimizer_class = {"AdamW": torch.optim.AdamW, "Lamb": optim.Lamb, "DeepSpeedCPUAdam": deepspeed_cpu_adam}
 scheduler_class = {"CosineAnnealingLR": CosineAnnealingLR, "LinearLR": LinearLR}
 def dataset_class(class_name):
     cls = registry.get_class(class_name)
@@ -74,8 +78,8 @@ class BaseTrainer:
         """Load optimizer"""
         optimizer_config = self.config['optimizer']
         optimizer_name = optimizer_config['name']
-        params = [(k, v) for k, v in self.model.model.named_parameters() if v.requires_grad]
-        params = {'params': [v for k, v in params]}
+        module = self.model if isinstance(self.model, torch.nn.Module) else self.model.model
+        params = {'params': [value for value in module.parameters() if value.requires_grad]}
         self.optimizer = optimizer_class[optimizer_name]([params], **optimizer_config['kwargs'])
 
     def load_scheduler(self):
@@ -338,6 +342,7 @@ class DenseRetrievalTrainer(BaseTrainer):
         save_paths = self._get_save_paths(suffix)
         model = self.accelerator.unwrap_model(self.model.model)
         model.save_pretrained(save_paths['lora'])
+        self.model.tokenizer.save_pretrained(save_paths['lora'])
 
         if is_best:
             self._save_best_metric(save_paths['project'])
@@ -472,9 +477,10 @@ class DCNTrainer(BaseTrainer):
                     dropout_rate=0.1,
                     user_id_embedding_dim=32*2  
                 )
-        model_path = os.path.join(self.config['model']['model_name_or_path'], 'dcn_model.pt')
-        print(f'loading model from {model_path}')
-        self.model.load_model(model_path)
+        model_path = os.path.join(self.config['model']['model_name_or_path'] or '', 'dcn_model.pt')
+        if self.config['model']['model_name_or_path']:
+            print(f'loading model from {model_path}')
+            self.model.load_model(model_path)
         if self.accelerator.is_main_process:
             print_trainable_params_stats(self.model)
 

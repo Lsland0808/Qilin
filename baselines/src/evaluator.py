@@ -580,6 +580,7 @@ class VLMCrossEncoderEvaluator:
         self.output_dir = kwargs.get("output_dir", "output")
         qrels_data_path = kwargs.get("qrels_data_path", "data/qrels.csv")
         self.qrels = load_csv(qrels_data_path)
+        self.mini_batch_size = kwargs.get("vlm_score_batch_size", 20)
         os.makedirs(self.output_dir, exist_ok=True)
 
     def evaluate(self):
@@ -618,22 +619,22 @@ class VLMCrossEncoderEvaluator:
                 note_idxs = batch['note_idxs']
                 search_idxs = batch['search_idxs']
                 
-                # Set mini-batch size
-                mini_batch_size = 20
-                batch_size = len(note_idxs)
                 scores_list = []
-                images_per_text = inputs['pixel_values'].size(0) // batch_size
-
-                # Process by mini-batch
-                for i in range(0, batch_size, mini_batch_size):
+                # Qwen's pixel tensor concatenates patches from variable-size images.
+                patch_counts = batch['inputs']['image_grid_thw'].prod(dim=-1).tolist()
+                patch_offsets = [0]
+                for count in patch_counts:
+                    patch_offsets.append(patch_offsets[-1] + count)
+                if len(patch_counts) != len(note_idxs) or patch_offsets[-1] != inputs['pixel_values'].size(0):
+                    raise ValueError("Expected exactly one image per VLM candidate")
+                for start in range(0, len(note_idxs), self.mini_batch_size):
+                    end = min(start + self.mini_batch_size, len(note_idxs))
                     mini_batch_inputs = {
-                        k: v[i:i+mini_batch_size] for k,v in inputs.items() if k != 'pixel_values'
+                        key: value[start:end] for key, value in inputs.items() if key != 'pixel_values'
                     }
-                    mini_batch_inputs['pixel_values'] = inputs['pixel_values'][i*images_per_text:(i+mini_batch_size)*images_per_text]
-                    mini_outputs = self.model(**mini_batch_inputs)
-                    mini_scores = mini_outputs.squeeze(-1)
-                    scores_list.append(mini_scores)
-                
+                    mini_batch_inputs['pixel_values'] = inputs['pixel_values'][patch_offsets[start]:patch_offsets[end]]
+                    scores_list.append(self.model(**mini_batch_inputs).squeeze(-1))
+
                 # Merge results from all mini-batches
                 scores = torch.cat(scores_list, dim=0).reshape(-1)
 

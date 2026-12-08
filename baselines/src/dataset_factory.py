@@ -6,7 +6,7 @@ import pandas as pd
 from PIL import Image
 from utils import *
 from transformers import AutoTokenizer, AutoProcessor
-from datasets import load_dataset
+from local_qilin import load_qilin, text_vector, qilin_image_path
 from torch.utils.data import DataLoader
 from registry import register_class
 @register_class
@@ -51,8 +51,8 @@ class DenseRetrievalTrainingDataProcessor:
         Returns:
             datasets.Dataset: The loaded dataset.
         """
-        self.corpus = load_dataset("THUIR/Qilin", 'notes')['train']
-        self.dataset = load_dataset("THUIR/Qilin", self.train_data_key)['train']
+        self.corpus = load_qilin(self.data_path, 'notes')
+        self.dataset = load_qilin(self.data_path, self.train_data_key)
 
     def get_note_content(self, note_idx):
         ret = ''
@@ -85,7 +85,7 @@ class DenseRetrievalTrainingDataProcessor:
             note_idxs.append(note_idx)
             
             # Randomly select N indices from negatives
-            negatives = [impression_result['note_idx'] for impression_result in impression_result_details if impression_result['click'] != 0]
+            negatives = [impression_result['note_idx'] for impression_result in impression_result_details if impression_result['click'] == 0]
             if len(negatives) < self.N:
                 # Randomly select from all notes
                 negatives = negatives + random.sample(range(len(self.corpus)), k=self.N-len(negatives))
@@ -158,8 +158,8 @@ class DenseRetrievalRerankingTestDataProcessor:
         self.dataset = self.load_data()
 
     def load_data(self):
-        self.corpus = load_dataset("THUIR/Qilin", 'notes')['train']
-        data = load_dataset("THUIR/Qilin", self.test_data_key)['train']
+        self.corpus = load_qilin(self.data_path, 'notes')
+        data = load_qilin(self.data_path, self.test_data_key)
         data = data.select(range(min(self.sample_num, len(data))))
         data = data.shard(num_shards=self.num_processes, index=self.local_rank, contiguous=True)
         return data
@@ -268,8 +268,8 @@ class NoteDataProcessor:
         Returns:
             datasets.Dataset: The loaded dataset.
         """
-        dataset = load_dataset("THUIR/Qilin", 'notes')['train'].shard(num_shards=self.num_processes, index=self.local_rank, contiguous=True)
-        self.corpus = load_dataset("THUIR/Qilin", 'notes')['train']
+        dataset = load_qilin(self.data_path, 'notes').shard(num_shards=self.num_processes, index=self.local_rank, contiguous=True)
+        self.corpus = load_qilin(self.data_path, 'notes')
         return dataset
     
     def get_note_content(self, note_idx):
@@ -350,7 +350,7 @@ class QueryDataProcessor:
         Returns:
             datasets.Dataset: The loaded dataset.
         """
-        dataset = load_dataset("THUIR/Qilin", 'search_test')['train'].shard(num_shards=self.num_processes, index=self.local_rank, contiguous=True)
+        dataset = load_qilin(self.data_path, 'search_test').shard(num_shards=self.num_processes, index=self.local_rank, contiguous=True)
         return dataset
 
     def collate_fn(self, batch):
@@ -411,6 +411,7 @@ class DCNTrainingDataProcessor:
         self.tokenizer.padding_side = 'right'
         self.train_data_key = kwargs.get('train_data_key', 'search_train')
         self.negative_pool = kwargs.get('negative_pool', 'search_result_details_with_idx')
+        self.embedding_split = getattr(self, "test_data_key", self.train_data_key)
         self.load_data()
 
     def get_note_content(self, note_idx):
@@ -425,9 +426,15 @@ class DCNTrainingDataProcessor:
         """
         Load dataset from disk
         """
-        self.corpus = load_dataset("THUIR/Qilin", 'notes')['train']
-        self.dataset = load_dataset("THUIR/Qilin", self.train_data_key)['train']
-        self.user_features = load_dataset("THUIR/Qilin", 'user_feat')['train']
+        self.corpus = load_qilin(self.data_path, 'notes')
+        self.dataset = load_qilin(self.data_path, self.train_data_key)
+        self.user_features = load_qilin(self.data_path, 'user_feat')
+
+    def get_note_embedding(self, note_idx):
+        return text_vector('notes', note_idx, self.get_note_content(note_idx))
+
+    def get_question_embedding(self, item):
+        return text_vector(self.embedding_split, item['_qilin_row'], item['query'])
 
     def get_note_dense_features(self, note_idx):
         """
@@ -509,7 +516,7 @@ class DCNTrainingDataProcessor:
             if positives:
                 pos_idx = random.choice(positives)
                 query_features['query_from_type'].append(torch.tensor(item.get('query_from_type', 15), dtype=torch.long))
-                query_features['question_embedding'].append(item['question_embedding'])
+                query_features['question_embedding'].append(self.get_question_embedding(item))
 
                 user_idx = item['user_idx']
                 user_dense = self.get_user_dense_features(user_idx)
@@ -528,7 +535,7 @@ class DCNTrainingDataProcessor:
                 note_dense = self.get_note_dense_features(pos_idx)
                 note_sparse = self.get_note_sparse_features(pos_idx)
                 note_features['dense'].append(note_dense)
-                note_features['note_embedding'].append(self.corpus[pos_idx]['note_embedding'])
+                note_features['note_embedding'].append(self.get_note_embedding(pos_idx))
                 for k, v in note_sparse.items():
                     if k not in note_features:
                         note_features[k] = []
@@ -542,7 +549,7 @@ class DCNTrainingDataProcessor:
                 
                 for neg_idx in selected_negs:
                     query_features['query_from_type'].append(torch.tensor(item.get('query_from_type', 15), dtype=torch.long))
-                    query_features['question_embedding'].append(item['question_embedding'])
+                    query_features['question_embedding'].append(self.get_question_embedding(item))
 
                     user_features['dense'].append(user_dense)
                     for k, v in user_sparse.items():
@@ -552,7 +559,7 @@ class DCNTrainingDataProcessor:
                     note_dense = self.get_note_dense_features(neg_idx)
                     note_sparse = self.get_note_sparse_features(neg_idx)
                     note_features['dense'].append(note_dense)
-                    note_features['note_embedding'].append(self.corpus[neg_idx]['note_embedding'])
+                    note_features['note_embedding'].append(self.get_note_embedding(neg_idx))
                     for k, v in note_sparse.items():
                         note_features[k].append(v)
                     labels.append(0)
@@ -627,8 +634,8 @@ class CrossEncoderTrainingDataProcessor:
             self.tokenizer.padding_side = 'right'
 
     def load_data(self):
-        self.corpus = load_dataset("THUIR/Qilin", 'notes')['train']
-        self.dataset = load_dataset("THUIR/Qilin", self.train_data_key)['train']
+        self.corpus = load_qilin(self.data_path, 'notes')
+        self.dataset = load_qilin(self.data_path, self.train_data_key)
 
     def get_note_content(self, note_idx):
         ret = ''
@@ -717,9 +724,9 @@ class DCNTestDataProcessor(DCNTrainingDataProcessor):
         """
         Load dataset from Huggingface
         """
-        self.corpus = load_dataset("THUIR/Qilin", 'notes')['train']
-        self.user_features = load_dataset("THUIR/Qilin", 'user_feat')['train']
-        data = load_dataset("THUIR/Qilin", self.test_data_key)['train']
+        self.corpus = load_qilin(self.data_path, 'notes')
+        self.user_features = load_qilin(self.data_path, 'user_feat')
+        data = load_qilin(self.data_path, self.test_data_key)
         data = data.select(range(min(self.sample_num, len(data))))
         self.dataset = data.shard(num_shards=self.num_processes, index=self.local_rank, contiguous=True)
 
@@ -758,7 +765,7 @@ class DCNTestDataProcessor(DCNTrainingDataProcessor):
                 note_dense = self.get_note_dense_features(note_idx)
                 note_sparse = self.get_note_sparse_features(note_idx)
                 note_features['dense'].append(note_dense)
-                note_features['note_embedding'].append(self.corpus[note_idx]['note_embedding'])
+                note_features['note_embedding'].append(self.get_note_embedding(note_idx))
                 for k, v in note_sparse.items():
                     if k not in note_features:
                         note_features[k] = []
@@ -766,7 +773,7 @@ class DCNTestDataProcessor(DCNTrainingDataProcessor):
                 note_idxs.append(note_idx)
                 search_idxs.append(search_idx)
 
-                query_features['question_embedding'].append(item['question_embedding'])
+                query_features['question_embedding'].append(self.get_question_embedding(item))
                 query_features['query_from_type'].append(torch.tensor(item.get('query_from_type', 15), dtype=torch.long))
                 user_features['dense'].append(user_dense)
                 for k, v in user_sparse.items():
@@ -841,8 +848,8 @@ class CrossEncoderTestDataProcessor:
         self.dataset = self.load_data()
 
     def load_data(self):
-        self.corpus = load_dataset("THUIR/Qilin", 'notes')['train']
-        data = load_dataset("THUIR/Qilin", self.test_data_key)['train']
+        self.corpus = load_qilin(self.data_path, 'notes')
+        data = load_qilin(self.data_path, self.test_data_key)
         data = data.select(range(min(self.sample_num, len(data))))
         data = data.shard(num_shards=self.num_processes, index=self.local_rank, contiguous=True)
         return data
@@ -932,8 +939,8 @@ class VLMCrossEncoderTrainingDataProcessor:
         return default_image
     
     def load_data(self):
-        self.corpus = load_dataset("THUIR/Qilin", 'notes')['train']
-        self.dataset = load_dataset("THUIR/Qilin", self.train_data_key)['train']
+        self.corpus = load_qilin(self.data_path, 'notes')
+        self.dataset = load_qilin(self.data_path, self.train_data_key)
 
     def get_note_content(self, note_idx):
         note = self.corpus[note_idx]
@@ -941,9 +948,8 @@ class VLMCrossEncoderTrainingDataProcessor:
         image_path = note['image_path']
         if len(image_path):
             try:
-                image_path = os.path.join('/mnt/ali-sh-1/usr/lihaitao/process_0106', image_path[0])
-                image = Image.open(image_path)
-                image = image.resize((1024, 1024))
+                with Image.open(qilin_image_path(self.data_path, image_path[0])) as cover:
+                    image = cover.convert('RGB').resize((1024, 1024))
                 image_size = image.size
                 if image_size[0]<=0 or image_size[1]<=0:
                     image = self.default_image
@@ -1074,8 +1080,8 @@ class VLMCrossEncoderTestDataProcessor(VLMCrossEncoderTrainingDataProcessor):
         self.default_image = self._create_default_image()
 
     def load_data(self):
-        self.corpus = load_dataset("THUIR/Qilin", 'notes')['train']
-        data = load_dataset("THUIR/Qilin", self.test_data_key)['train']
+        self.corpus = load_qilin(self.data_path, 'notes')
+        data = load_qilin(self.data_path, self.test_data_key)
         data = data.select(range(min(self.sample_num, len(data))))
         data = data.shard(num_shards=self.num_processes, index=self.local_rank, contiguous=True)
         return data
