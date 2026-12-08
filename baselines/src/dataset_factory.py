@@ -177,7 +177,8 @@ class DenseRetrievalRerankingTestDataProcessor:
         notes = []
         note_idxs = []
         search_idxs = []
-        batch = [batch]
+        if isinstance(batch, dict):
+            batch = [batch]
         for item in batch:
             query = item["query"]
             search_idx = item['search_idx'] if 'search_idx' in item else item['request_idx']

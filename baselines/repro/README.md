@@ -71,6 +71,7 @@ qrels 的行号。此前对“直接跑会因 ID 不同产生全零指标”的�
 ## 兼容改动
 
 - 将数据读取接到本地 Parquet，并保留行序。VLM 读取 `image_path` 的实际根目录。
+- DPR 评测接受 Search 单条字典或 Rec batch size 1 返回的列表，保留原始候选及打分。
 - DPR 的负样本条件由 `click != 0` 改为 `click == 0`，保存 tokenizer 以便 DCN 复用训练权重。
 - 使用官方 DPR 生成的文本向量补齐 DCN 输入，DCN 在没有作者权重时明确从头初始化。
 - Cross 和 VLM 的分类头加入优化器。默认 AdamW 改用 PyTorch AdamW，
