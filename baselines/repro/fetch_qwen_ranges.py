@@ -125,11 +125,20 @@ def main():
     metadata = {"config.json", "generation_config.json", "chat_template.json", "tokenizer.json",
                 "tokenizer_config.json", "preprocessor_config.json", "merges.txt", "vocab.json",
                 "model.safetensors.index.json"}
+    by_path = {entry["path"]: entry for entry in model_tree}
     for file in sorted(metadata):
+        path = args.output / file
+        entry = by_path[file]
+        body = path.read_bytes() if path.is_file() else b""
+        header = f"blob {entry['size']}\0".encode()
+        if len(body) == entry["size"] and hashlib.sha1(header + body).hexdigest() == entry["oid"]:
+            continue
         body = http(f"{HF}/{REPO}/resolve/{REVISION}/{file}")
+        if len(body) != entry["size"] or hashlib.sha1(header + body).hexdigest() != entry["oid"]:
+            raise ValueError(f"Pinned metadata integrity check failed: {file}")
         staged = args.output / f"{file}.range-tmp"
         staged.write_bytes(body)
-        staged.replace(args.output / file)
+        staged.replace(path)
     with tempfile.TemporaryDirectory(prefix="qilin-qwen-ranges-") as folder:
         with ThreadPoolExecutor(max_workers=args.workers) as executor:
             for entry in weights:
