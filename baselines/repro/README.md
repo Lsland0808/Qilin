@@ -39,6 +39,9 @@ fsspec 2025.3.0、aiohttp 3.13.2。
 参数为 `--include '*.json' '*.safetensors' 'vocab.txt' 'merges.txt' 'tokenizer.model' --max-workers 3`。
 镜像吞吐较慢时分段下载并传回服务器。只有在权重 SHA-256 与官方 LFS 元数据一致后，
 才写入记录仓库、revision 和权重校验值的 `.repro-ready`。
+队列自身也可调用 `bash repro/weights.sh <本地模型名>` 续传缺失权重。
+固定公开 revision 分别为 BERT `8f23c25b06e129b6c986331a13d8d025a92cf0ea`
+与 Qwen2-VL `eed13092ef92e448dd6875b2a00151bd3f7db0ac`。
 
 ## 训练和评测口径
 

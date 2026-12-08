@@ -28,6 +28,12 @@ printf '%s START run=%s mode=%s git=%s GPU=%s\n' "$(date -Iseconds)" "$run_id" "
 [[ -f "$runs/setup/env.ready" ]]
 "$python" -c 'import torch; print(torch.__version__, torch.version.cuda, torch.cuda.get_device_name(0))'
 
+for model in bert-base-chinese Qwen2-VL-7B-Instruct; do
+    if [[ ! -s "$models/$model/.repro-ready" ]]; then
+        QILIN_MODELS="$models" bash repro/weights.sh "$model" >> "$work/download-$model.log" 2>&1 &
+    fi
+done
+
 wait_weights() {
     local name=$1
     local deadline=$((SECONDS + 10800))
@@ -101,9 +107,11 @@ if [[ $mode != full ]]; then
 fi
 
 if [[ $mode != smoke ]]; then
+    wait_weights bert-base-chinese
     for scene in search recommendation; do
         train "cross-$scene" "$scene" cross
     done
+    wait_weights Qwen2-VL-7B-Instruct
     for scene in search recommendation; do
         train "vlm7b-$scene" "$scene" vlm7b
     done
