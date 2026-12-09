@@ -1012,9 +1012,12 @@ class VLMCrossEncoderTrainer(BaseTrainer):
         require_finite("loss", loss)
         
         self.accelerator.backward(loss)
-        
+        if self.accelerator.mixed_precision != "fp16":
+            gradients = [p.grad for p in self.model.parameters() if p.grad is not None]
+            require_finite("gradient_norm", torch.nn.utils.get_total_norm(gradients))
         self.optimizer.step()
-        self.scheduler.step()
+        if not self.accelerator.optimizer_step_was_skipped:
+            self.scheduler.step()
         self.optimizer.zero_grad()
         
         return loss

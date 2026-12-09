@@ -42,6 +42,12 @@ def save_state(path, trainer, progress):
         torch.save(state, file)
         file.flush()
         os.fsync(file.fileno())
+    if path.is_file():
+        previous = path.with_name("resume.previous.pt")
+        previous_temp = previous.with_suffix(".tmp")
+        previous_temp.unlink(missing_ok=True)
+        os.link(path, previous_temp)
+        previous_temp.replace(previous)
     temporary.replace(path)
     print(f"RESUME_SAVED {path} {progress}", flush=True)
 

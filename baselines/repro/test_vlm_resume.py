@@ -58,6 +58,7 @@ class VLMResumeTest(unittest.TestCase):
             train_vlm(first, root / "restart", 2026, 2, 2, 2, 3)
             resumed = Trainer()
             b, _ = train_vlm(resumed, root / "restart", 2026, 2, 2, 2, 7)
+            self.assertTrue((root / "restart" / "resume.previous.pt").is_file())
             self.assertEqual(a, b)
             self.assertEqual(uninterrupted.batches, first.batches + resumed.batches)
             self.assertEqual(uninterrupted.scheduler.state_dict(), resumed.scheduler.state_dict())
