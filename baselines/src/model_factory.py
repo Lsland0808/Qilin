@@ -3,7 +3,8 @@ from datasets import load_from_disk, load_dataset
 from torch.utils.data import DataLoader
 from registry import register_class
 from transformers import AutoModelForCausalLM, AutoTokenizer, AutoModel, AutoProcessor, AutoModelForImageTextToText
-from transformers import AutoConfig
+from transformers import AutoConfig, BitsAndBytesConfig
+from vlm_diagnostics import require_finite
 from peft import LoraConfig, get_peft_model, PeftModel, TaskType
 import os
 import jieba
@@ -347,13 +348,22 @@ class VLMCrossEncoderModel(torch.nn.Module):
         self.config = config
         self.model_config = config['model']
         
+        self.stable_fp32 = self.model_config.get("stable_fp32", False)
+        load_options = {"load_in_4bit": self.model_config["load_in_4bit"]}
+        if self.stable_fp32 and load_options["load_in_4bit"]:
+            load_options = {"quantization_config": BitsAndBytesConfig(
+                load_in_4bit=True, bnb_4bit_compute_dtype=torch.float32,
+                bnb_4bit_quant_type="fp4",
+            )}
         self.model = AutoModelForImageTextToText.from_pretrained(
-            self.model_config['model_name_or_path'],
+            self.model_config["model_name_or_path"],
             trust_remote_code=True,
-            load_in_4bit=self.model_config['load_in_4bit'],
-            dtype=torch.float16,
+            dtype=torch.float32 if self.stable_fp32 else torch.float16,
             device_map={"": torch.cuda.current_device()},
+            **load_options,
         )
+        if self.stable_fp32:
+            self.model.model.visual.register_forward_hook(self._check_vision)
         if self.model_config['gradient_checkpointing']:
             self.model.gradient_checkpointing_enable()
             self.model.enable_input_require_grads()
@@ -363,13 +373,14 @@ class VLMCrossEncoderModel(torch.nn.Module):
         self.classifier = torch.nn.Linear(self.model.config.get_text_config().hidden_size, 1)
         
         classifier_path = os.path.join(self.model_config['lora_checkpoint_dir'], 'classifier.pt')
-        if os.path.exists(classifier_path):
+        if os.path.exists(classifier_path) and not self.model_config.get('resume_from_training_state'):
             self.classifier.load_state_dict(torch.load(classifier_path))
             print(f"Loaded classifier parameters from {classifier_path}")
     
     def _setup_lora(self, model):
         print(f"Try to load lora model from {self.model_config['lora_checkpoint_dir']}")
-        if os.path.exists(os.path.join(self.model_config['lora_checkpoint_dir'], 'adapter_config.json')):
+        if (not self.model_config.get('resume_from_training_state')
+                and os.path.exists(os.path.join(self.model_config['lora_checkpoint_dir'], 'adapter_config.json'))):
             model.load_adapter(self.model_config['lora_checkpoint_dir'], 'cross_encoder', is_trainable=True)
             print("Load cross_encoder lora adapter from", self.model_config['lora_checkpoint_dir'])
         else:
@@ -384,10 +395,23 @@ class VLMCrossEncoderModel(torch.nn.Module):
             model.add_adapter(peft_config, "cross_encoder")
             print('Add cross_encoder lora adapter from init')
 
+    @staticmethod
+    def _check_vision(module, args, output):
+        if isinstance(output, torch.Tensor):
+            value = output
+        else:
+            value = output.pooler_output if output.pooler_output is not None else output.last_hidden_state
+        require_finite("vision_output", value)
+
     def forward(self, **inputs):   
+        if self.stable_fp32:
+            require_finite("pixel_values", inputs["pixel_values"])
         outputs = self.model(**inputs, output_hidden_states=True)
         
         hidden_states = outputs.hidden_states[-1]
+        if self.stable_fp32:
+            require_finite("text_hidden_state", hidden_states)
+            hidden_states = hidden_states.float()
         features = mean_token_pool(
             last_hidden_states=hidden_states,
             attention_mask=inputs['attention_mask']

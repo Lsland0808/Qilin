@@ -20,6 +20,7 @@ from accelerate.utils import set_seed
 from evaluator import calculate_metrics, load_csv
 from local_qilin import encode_text, load_qilin
 from trainer import trainer_class
+from vlm_resume import train_vlm
 
 TEST_ROWS = {"search": 6192, "recommendation": 11115}
 SEED = 2026
@@ -60,7 +61,7 @@ def config_for(args):
     if model == "dpr":
         config["training"]["negatives_x_device"] = False
     config["evaluation"].update(
-        sample_num=2 if args.smoke else TEST_ROWS[scene],
+        sample_num=2 if args.smoke or args.stop_after_updates else TEST_ROWS[scene],
         output_dir=str(args.output / "evaluation"),
         qrels_data_path=str(ROOT.parent / f"datasets/{scene}.test.qrels.csv"),
         test_data_key=split,
@@ -69,6 +70,9 @@ def config_for(args):
         num_machines=1,
     )
     if model == "vlm7b":
+        if args.resumable_vlm:
+            m["stable_fp32"] = True
+            config["training"]["checkpoint_every_updates"] = args.checkpoint_every
         config["evaluation"]["vlm_score_batch_size"] = 2
     config["optimizer"]["kwargs"]["lr"] = float(config["optimizer"]["kwargs"]["lr"])
     config["optimizer"]["kwargs"]["eps"] = float(config["optimizer"]["kwargs"]["eps"])
@@ -118,12 +122,42 @@ def train(args):
         else:
             raise ValueError("DCN requires a smoke DPR checkpoint or production features")
     config = config_for(args)
-    args.output.mkdir(parents=True, exist_ok=False)
-    (args.output / "config.yaml").write_text(yaml.safe_dump(config, sort_keys=False))
+    state_exists = args.resumable_vlm and (args.output / "resume.pt").is_file()
+    args.output.mkdir(parents=True, exist_ok=state_exists)
+    config_path = args.output / "config.yaml"
+    effective_config = yaml.safe_dump(config, sort_keys=False)
+    if state_exists:
+        if config_path.read_text() != effective_config:
+            raise ValueError("Refusing to resume with a different effective config")
+        # Rebuild the base and initialize adapters before the complete state is restored.
+        config["model"]["resume_from_training_state"] = True
+    else:
+        config_path.write_text(effective_config)
     set_seed(SEED)
     trainer = trainer_class[config["trainer"]](config)
     trainable = sum(param.numel() for group in trainer.optimizer.param_groups for param in group["params"])
     print(f"TRAINER_READY scene={args.scene} model={args.model} trainable={trainable}", flush=True)
+    if args.resumable_vlm:
+        if trainer.accelerator.mixed_precision != "no":
+            raise ValueError("The V100 stability path requires ACCELERATE_MIXED_PRECISION=no")
+        progress, paused = train_vlm(
+            trainer, args.output, SEED, config["training"]["num_epochs"],
+            config["datasets"]["batch_size"], args.checkpoint_every, args.stop_after_updates,
+        )
+        if paused:
+            if args.probe_eval:
+                evaluate(trainer, args, config)
+                print("VLM_PROBE_EVAL_OK", flush=True)
+            trainer.accelerator.end_training()
+            print(f"VLM_CHECK_PAUSED updates={progress['updates']}", flush=True)
+            return
+        trainer.save_checkpoint(is_best=False)
+        evaluate(trainer, args, config)
+        trainer.accelerator.end_training()
+        (args.output / "complete").touch()
+        print(f"STAGE_OK model=vlm7b scene={args.scene} updates={progress['updates']}", flush=True)
+        return
+
     step = updates = 0
     for epoch in range(1, config["training"]["num_epochs"] + 1):
         for batch in trainer.train_data_loader:
@@ -195,11 +229,20 @@ def main():
     parser.add_argument("--features", type=Path)
     parser.add_argument("--dpr-checkpoint", type=Path)
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--resumable-vlm", action="store_true")
+    parser.add_argument("--checkpoint-every", type=int, default=500)
+    parser.add_argument("--stop-after-updates", type=int)
+    parser.add_argument("--probe-eval", action="store_true")
     args = parser.parse_args()
     if args.mode == "train" and (not args.model or not args.models):
         parser.error("train requires --model and --models")
     if args.mode == "encode" and not args.dpr_checkpoint:
         parser.error("encode requires --dpr-checkpoint")
+    if args.resumable_vlm and (args.mode != "train" or args.model != "vlm7b" or args.smoke):
+        parser.error("--resumable-vlm requires a VLM train run without --smoke")
+    if args.checkpoint_every < 1 or (args.stop_after_updates is not None
+                                    and (not args.resumable_vlm or args.stop_after_updates < 1)):
+        parser.error("invalid checkpoint interval or --stop-after-updates")
     (train if args.mode == "train" else encode)(args)
 
 

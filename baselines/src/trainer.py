@@ -1,3 +1,4 @@
+from vlm_diagnostics import require_finite
 from accelerate import Accelerator
 from evaluator import *
 from dataset_factory import *
@@ -1006,7 +1007,9 @@ class VLMCrossEncoderTrainer(BaseTrainer):
         logits = self.model(**inputs)
         
         loss_fn = torch.nn.BCEWithLogitsLoss()
-        loss = loss_fn(logits.view(-1), labels.view(-1))
+        require_finite("logits", logits)
+        loss = loss_fn(logits.float().view(-1), labels.float().view(-1))
+        require_finite("loss", loss)
         
         self.accelerator.backward(loss)
         

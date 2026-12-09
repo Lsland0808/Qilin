@@ -959,7 +959,8 @@ class VLMCrossEncoderTrainingDataProcessor:
             
         return {
             'text': self._get_text_content(note),
-            'image': image
+            'image': image,
+            'cover_fallback': image is self.default_image,
         }
     
     def _get_text_content(self, note):
@@ -974,9 +975,11 @@ class VLMCrossEncoderTrainingDataProcessor:
         queries = []
         images = []
         labels = []
+        pairs = []
 
         for item in batch:
             query = item["query"]
+            request_id = item.get("search_idx", item.get("request_idx"))
             impression_result_details = item[self.negative_pool]
             
             positives = [impression_result['note_idx'] for impression_result in impression_result_details if impression_result['click'] == 1]
@@ -1007,6 +1010,8 @@ class VLMCrossEncoderTrainingDataProcessor:
             queries.append(conversation)
             images.append(vertical_concat_images([query_image, note_content['image']]) if self.use_recent_clicked_note_images else note_content['image'])
             labels.append(1)
+            pairs.append({"request_id": request_id, "note_id": positive_idx,
+                          "label": 1, "cover_fallback": note_content["cover_fallback"]})
             
             negatives = [impression_result['note_idx'] for impression_result in impression_result_details if impression_result['click'] == 0]
             if len(negatives) < self.negative_samples:
@@ -1029,6 +1034,8 @@ class VLMCrossEncoderTrainingDataProcessor:
                 queries.append(conversation)
                 images.append(vertical_concat_images([query_image, note_content['image']]) if self.use_recent_clicked_note_images else note_content['image'])
                 labels.append(0)
+                pairs.append({"request_id": request_id, "note_id": note_idx,
+                              "label": 0, "cover_fallback": note_content["cover_fallback"]})
 
         text_prompts = [self.processor.apply_chat_template(q, add_generation_prompt=True) for q in queries]
         inputs = self.processor(
@@ -1042,7 +1049,7 @@ class VLMCrossEncoderTrainingDataProcessor:
         
         labels = torch.tensor(labels, dtype=torch.float)
         
-        return {"inputs": inputs, "labels": labels}
+        return {"inputs": inputs, "labels": labels, "pairs": pairs}
 
     def get_dataloader(self):
         return DataLoader(

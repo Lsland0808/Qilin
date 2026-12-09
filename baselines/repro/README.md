@@ -106,3 +106,32 @@ tmux new-session -d -s qilin234-qwen-ranges \
   曾以单分片试验 Xet 加速并停止该试验，未用它发布权重。
 - 用已发布的 7B tokenizer 和 processor 预检查了两场景训练、评测各一条真实请求的图像 patch 数与占位符数量。
   Transformers 4.57.3 在此环境默认使用 fast image processor，版本差异可能影响与作者分数的逐位对照。
+
+## 2026-12-09 恢复 Search VLM 第 11,680 步失败
+
+原运行目录 `v100-20261208` 的两场景 Cross 结果和 VLM 失败现场继续保存。恢复队列先跑
+Search/Rec 各自的 DPR、全量文本向量和 DCN-V2，再分别验证和正式重跑 Search/Rec VLM。
+独立路线或场景失败时，队列记录 `ROUTE_FAILED` 并继续其余独立阶段，最终返回非零。
+每个 GPU 阶段开始前等待 V100 连续三次无计算进程，采样间隔 10 秒。此轮不停止其他任务。
+
+```bash
+cd /root/lixuanlin/project1/baseline/Qilin/baselines
+bash repro/recover.sh v100-recovery-20261209
+```
+
+会话 `qilin-v100-recovery-20261209`，运行目录
+`/root/lixuanlin/project1/runs/qilin-234/v100-recovery-20261209`。从 `queue.log`
+看进度，用阶段日志看每 50 步和失败信息。也可以传第二个参数 `dcn-only`、`vlm-only`
+或 `vlm-check`，分别执行 DCN 路线、VLM 路线或只验证 VLM 两场景。同一 run ID
+会复用完成阶段和可恢复的 VLM 状态，也会复用已经完成的向量文件。
+
+VLM 保留官方 Qwen2-VL-7B 权重、4-bit FP4 与 LoRA、输入和损失；
+V100 恢复配置将 4-bit 量化计算及其余模块使用 FP32，关闭 FP16 AMP。
+Search/Rec 每批仍为 2 个请求。原因是旧运行的 FP16 溢出待证实，先采用
+一个稳定性对照；这个配置的 GPU 验证门槛是每场景两次更新后退出，再加载到
+四次更新并对头两条测试请求评分。正式 Search 和 Rec 使用独立全量阶段，Search 从零重训。
+每 500 次有效更新和每轮结束保存 `resume.pt`，包含 LoRA/分类头、
+优化器、调度器、scaler（若启用）、随机数与数据游标。固定每轮请求排列，
+加载同一份配置和公开基座后，从下一未完成批次继续。支持代码用 CPU 单元测试比对中断
+与不中断的 batch、scheduler 和模型参数。前向检查像素、视觉输出、文本末层、logits
+与 loss，非 AMP 路径还检查反传后的梯度范数。失败记录保存在阶段的 `failures.jsonl`。
