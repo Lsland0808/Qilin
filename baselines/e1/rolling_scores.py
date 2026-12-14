@@ -1,9 +1,13 @@
 """One isolated subprocess per fold and upstream model."""
 
-import json, os, sys
-from types import SimpleNamespace
+import json
+import os
+import sys
 from pathlib import Path
+from types import SimpleNamespace
+
 import pandas as pd
+
 from evaluate import align
 
 
@@ -24,7 +28,9 @@ def target(out, fold):
 
 def worker(out, fold, model):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "repro"))
-    import run, dataset_factory as factory, torch
+    import dataset_factory as factory
+    import run
+    import torch
     from local_qilin import load_qilin
 
     data = Path(os.environ["QILIN_DATASETS"])
@@ -83,6 +89,7 @@ def worker(out, fold, model):
 
     def config(args):
         c = config_for(args)
+        c["logger"]["log_with"] = None
         c["evaluation"]["sample_num"] = len(test)
         # No official test labels in rolling evaluation.
         qrels = directory / "labels.csv"

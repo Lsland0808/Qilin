@@ -1,7 +1,8 @@
+import json
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
-from pathlib import Path
-import json
 
 METRICS = ["NDCG@10", "MRR@10", "MAP@10", "MRR@100", "MAP@100"]
 QRELS = Path(__file__).resolve().parents[2] / "datasets/search.test.qrels.csv"

@@ -1,9 +1,10 @@
-from pathlib import Path
+import json
 from collections import defaultdict, deque
+
 import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
-import json
+
 from evaluate import QRELS, audit
 
 DETAIL = "search_result_details_with_idx"
@@ -39,7 +40,7 @@ def expand(data, split):
                 (*base, i, pid, d.get("position", np.nan), d.get("click", np.nan))
             )
     df = pd.DataFrame(
-        rows, columns="qid search_idx user start end idx pid position y".split()
+        rows, columns=["qid", "search_idx", "user", "start", "end", "idx", "pid", "position", "y"]
     )
     df["candidate_id"] = split + ":" + df.qid.astype(str) + ":" + df.idx.astype(str)
     if split == "test":
