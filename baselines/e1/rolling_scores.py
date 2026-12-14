@@ -28,6 +28,7 @@ def target(out, fold):
 
 def worker(out, fold, model):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "repro"))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
     import dataset_factory as factory
     import run
     import torch
