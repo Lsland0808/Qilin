@@ -1,0 +1,1 @@
+{"seed":[2026,2027,2028],"split":[0.3,0.5,0.7,0.9],"trees":1000,"leaves":31,"tree_lr":0.05,"tree_patience":50,"batch":64,"epochs":30,"lr":0.001,"patience":5,"bootstrap":10000,"min_gain":0.002,"mrr_floor":-0.001,"p95_ratio":2}
