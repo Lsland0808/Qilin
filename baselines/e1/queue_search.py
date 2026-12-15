@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -17,6 +18,7 @@ root = Path(os.environ["QILIN_RUN_ROOT"])
 cfg = json.loads(Path("configs/search.json").read_text())
 sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
 current = "preflight"
+worker = os.getenv("E1_WORKER")
 
 
 def save(path, obj):
@@ -28,7 +30,7 @@ def save(path, obj):
 def state(status, **extra):
     print(time.ctime(), current, status, extra, flush=True)
     save(
-        out / "status.json",
+        out / ("status.json" if worker is None else f"gpu{worker}.json"),
         dict(stage=current, state=status, commit=sha, time=time.time(), **extra),
     )
 
@@ -158,9 +160,33 @@ def rerank(smoke):
     )
 
 
+def fold_groups(folds):
+    order = [key for key in folds if key != "smoke"]
+    return [
+        [f for f in order if f in group]
+        for group in (("B", "D", "T2"), ("C", "E", "T1"))
+    ]
+
+
+def run_group(gpu, folds):
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES=str(gpu), E1_WORKER=str(gpu))
+    subprocess.run(
+        [sys.executable, "-u", __file__, str(out), *folds], env=env, check=True
+    )
+
+
 if __name__ == "__main__":
     try:
         state("running")
+        if worker is not None:
+            metadata = json.loads((out / "manifest.json").read_text())
+            if metadata["commit"] != sha:
+                raise RuntimeError("worker commit mismatch")
+            identity = metadata["hash"]
+            for fold in sys.argv[2:]:
+                upstream(fold)
+            state("completed")
+            sys.exit(0)
         identity = signature()
         manifest = out / "manifest.json"
         if manifest.exists() and json.loads(manifest.read_text())["hash"] != identity:
@@ -174,13 +200,14 @@ if __name__ == "__main__":
         current = "gpu"
         import torch
 
-        if not torch.cuda.is_available():
+        dual = os.getenv("E1_DUAL") == "1"
+        if not torch.cuda.is_available() or (dual and torch.cuda.device_count() != 2):
             raise RuntimeError("CUDA unavailable")
         if subprocess.check_output(
             [
                 "nvidia-smi",
                 "-i",
-                "0",
+                "0,1" if dual else "0",
                 "--query-compute-apps=pid",
                 "--format=csv,noheader",
             ],
@@ -189,12 +216,25 @@ if __name__ == "__main__":
             raise RuntimeError("GPU busy")
         upstream("smoke")
         rerank(True)
-        for f in json.loads((out / "coverage.json").read_text())["folds"]:
-            if f != "smoke":
-                upstream(f)
+        folds = json.loads((out / "coverage.json").read_text())["folds"]
+        if dual:
+            current = "parallel-upstream"
+            groups = fold_groups(folds)
+            state("running", groups=groups)
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                futures = [
+                    pool.submit(run_group, i, group) for i, group in enumerate(groups)
+                ]
+                for future in futures:
+                    future.result()
+            os.environ["CUDA_VISIBLE_DEVICES"] = "0"
+        else:
+            for f in folds:
+                if f != "smoke":
+                    upstream(f)
         rerank(False)
         state("completed")
-    except BaseException as exc:
+    except (Exception, KeyboardInterrupt) as exc:
         state("failed", reason=str(exc))
         traceback.print_exc()
         sys.exit(1)

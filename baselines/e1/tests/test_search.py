@@ -72,7 +72,22 @@ class Pipeline(unittest.TestCase):
                     )
             df = pd.DataFrame(
                 rows,
-                columns=["qid", "pid", "idx", "candidate_id", "position", "y", "n", "fold", "cross", "dcn", "note_type", "taxonomy1_id", "taxonomy2_id", "cover"],
+                columns=[
+                    "qid",
+                    "pid",
+                    "idx",
+                    "candidate_id",
+                    "position",
+                    "y",
+                    "n",
+                    "fold",
+                    "cross",
+                    "dcn",
+                    "note_type",
+                    "taxonomy1_id",
+                    "taxonomy2_id",
+                    "cover",
+                ],
             )
             features(df, ["cross", "dcn"], folder)
             names = ["tree_2026", "mlp_2026", "attention_2026"]
@@ -80,3 +95,23 @@ class Pipeline(unittest.TestCase):
                 run(folder, name, cfg)
             report(folder, names, cfg)
             self.assertTrue((folder / "E1_Search_Report.md").exists())
+
+
+class TestParallel(unittest.TestCase):
+    def test_parallel(self):
+        from unittest.mock import patch
+        import os, sys
+
+        with (
+            patch.dict(os.environ, QILIN_DATASETS=".", QILIN_RUN_ROOT="."),
+            patch.object(sys, "argv", ["queue_search.py", "."]),
+        ):
+            import queue_search as q
+
+            folds = ["smoke", "B", "C", "D", "E", "T1", "T2"]
+            self.assertEqual(q.fold_groups(folds), [["B", "D", "T2"], ["C", "E", "T1"]])
+            with patch.object(q.subprocess, "run") as call:
+                q.run_group(1, ["C", "E", "T1"])
+                self.assertEqual(
+                    call.call_args.kwargs["env"]["CUDA_VISIBLE_DEVICES"], "1"
+                )
