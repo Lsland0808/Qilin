@@ -1,5 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import shutil
+from scene import SCENE, REC
 import json
 import os
 import subprocess
@@ -22,7 +24,9 @@ worker = os.getenv("E1_WORKER")
 
 
 def save(path, obj):
-    tmp = path.with_suffix(".tmp")
+    import threading
+
+    tmp = path.with_suffix(f".{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(obj, indent=2))
     tmp.replace(path)
 
@@ -37,8 +41,8 @@ def state(status, **extra):
 
 def signature():
     digest = hashlib.sha256(json.dumps([cfg, sha]).encode())
-    paths = [Path("../../datasets/search.test.qrels.csv")]
-    for split in ["search_train", "search_test", "notes", "user_feat"]:
+    paths = [Path(f"../../datasets/{SCENE}.test.qrels.csv")]
+    for split in [SCENE + "_train", SCENE + "_test", "notes", "user_feat"]:
         paths.extend(sorted((data / split).glob("*.parquet")))
     paths.extend(
         sorted((Path(os.environ["QILIN_MODELS"]) / "bert-base-chinese").glob("*"))
@@ -49,7 +53,7 @@ def signature():
         ("vlm7b", "v100-recovery-20261209"),
     ]:
         paths.extend(
-            (root / run / (model + "-search")).glob("evaluation/rerank_results.csv")
+            (root / run / (model + "-" + SCENE)).glob("evaluation/rerank_results.csv")
         )
     for p in paths:
         if not p.is_file():
@@ -73,6 +77,8 @@ def stage(key, task, outputs):
         state("reused")
         return
     state("running")
+    if REC and shutil.disk_usage(out).free < 100 * 2**30:
+        raise RuntimeError("paused: free space below 100 GiB")
     start = time.monotonic()
     task()
     for p in outputs:
@@ -88,7 +94,15 @@ def launch(log, args, precision="no"):
             [sys.executable, "-u", *args],
             stdout=f,
             stderr=subprocess.STDOUT,
-            env=dict(os.environ, ACCELERATE_MIXED_PRECISION=precision),
+            env=dict(
+                os.environ,
+                ACCELERATE_MIXED_PRECISION=precision,
+                **(
+                    {"CUDA_VISIBLE_DEVICES": str(int(args[2].startswith("attention")))}
+                    if REC and args[0] == "train.py"
+                    else {}
+                ),
+            ),
             check=True,
         )
 
@@ -98,7 +112,7 @@ def upstream(fold):
     path.mkdir(exist_ok=True)
     for model in (
         ["cross", "dpr", "dcn"]
-        if fold == "smoke"
+        if fold.startswith("smoke")
         else ["cross", "dpr", "vectors", "dcn"]
     ):
 
@@ -115,7 +129,7 @@ def upstream(fold):
         suffixes = {
             "cross": ["scores.parquet"],
             "dpr": ["checkpoint/config.json"],
-            "vectors": ["notes.npy", "search_train.npy", "search_test.npy"],
+            "vectors": ["notes.npy", SCENE + "_train.npy", SCENE + "_test.npy"],
             "dcn": ["scores.parquet"],
         }
         stage(fold + "-" + model, execute, [path / model / s for s in suffixes[model]])
@@ -135,7 +149,8 @@ def rerank(smoke):
     names = ["tree_2026"] + [
         f"{kind}_{s}" for s in params["seed"] for kind in ["mlp", "attention"]
     ]
-    for name in names:
+
+    def fit(name):
         stage(
             prefix + name,
             lambda: launch(
@@ -144,6 +159,14 @@ def rerank(smoke):
             ),
             [folder / name / "predictions.parquet", folder / name / "latency.json"],
         )
+
+    if REC and not smoke:
+        fit(names[0])
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(fit, names[1:]))
+    else:
+        for name in names:
+            fit(name)
     stage(
         prefix + "report",
         lambda: report(folder, names, params),
@@ -154,7 +177,7 @@ def rerank(smoke):
                 "latency.csv",
                 "slices.csv",
                 "paired_bootstrap.csv",
-                "E1_Search_Report.md",
+                "E1_Rec_Report.md" if REC else "E1_Search_Report.md",
             ]
         ],
     )
@@ -214,7 +237,13 @@ if __name__ == "__main__":
             text=True,
         ).strip():
             raise RuntimeError("GPU busy")
-        upstream("smoke")
+        if REC:
+            current = "dual-smoke"
+            state("running")
+            with ThreadPoolExecutor(2) as pool:
+                list(pool.map(run_group, [0, 1], [["smoke"], ["smokeC"]]))
+        else:
+            upstream("smoke")
         rerank(True)
         folds = json.loads((out / "coverage.json").read_text())["folds"]
         if dual:

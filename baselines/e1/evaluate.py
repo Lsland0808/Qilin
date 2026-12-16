@@ -1,11 +1,12 @@
 import json
+from scene import SCENE, REC
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 METRICS = ["NDCG@10", "MRR@10", "MAP@10", "MRR@100", "MAP@100"]
-QRELS = Path(__file__).resolve().parents[2] / "datasets/search.test.qrels.csv"
+QRELS = Path(__file__).resolve().parents[2] / f"datasets/{SCENE}.test.qrels.csv"
 
 
 def metrics(y, n):
@@ -58,8 +59,8 @@ def audit(test, root, out):
         ("dcn", "v100-recovery-20261209"),
         ("vlm7b", "v100-recovery-20261209"),
     ]:
-        directory = root / run / (model + "-search")
-        if model == "vlm7b" and not (directory / "complete").exists():
+        directory = root / run / (model + "-" + SCENE)
+        if model == "vlm7b" and (REC or not (directory / "complete").exists()):
             continue
         if not (directory / "complete").exists():
             raise ValueError(directory)

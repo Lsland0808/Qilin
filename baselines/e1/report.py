@@ -1,4 +1,5 @@
 import json
+from scene import REC
 
 import numpy as np
 import pandas as pd
@@ -75,6 +76,8 @@ def report(folder, names, cfg):
     pd.DataFrame(summary).to_csv(folder / "summary.csv", index=False)
     pd.DataFrame(buckets).to_csv(folder / "slices.csv", index=False)
     pd.DataFrame(timing).T.to_csv(folder / "latency.csv")
+    clustered = []
+    users = test.groupby("qid").user.first() if REC else None
     rows = []
     tree = "tree_2026"
     for left, right in [
@@ -84,6 +87,15 @@ def report(folder, names, cfg):
         ("attention", "mlp"),
     ] + [(f"attention_{s}", f"mlp_{s}") for s in cfg["seed"]]:
         delta = (table[left] - table[right]).to_numpy()
+        if REC and users.duplicated().any():
+            u = users.reindex(table[left].index)
+            if u.isna().any():
+                raise ValueError("user alignment")
+            low, high = cluster_ci(delta, u.to_numpy(), cfg["bootstrap"])
+            for k, v, l, h in zip(METRICS, delta.mean(0), low, high):
+                clustered.append(
+                    dict(model=left, reference=right, metric=k, delta=v, low=l, high=h)
+                )
         lo, hi = bootstrap(delta, cfg["bootstrap"])
         for k, v, l, h in zip(METRICS, delta.mean(0), lo, hi):
             rows.append(
@@ -112,10 +124,73 @@ def report(folder, names, cfg):
         "|模型|NDCG@10|MRR@10|MAP@10|",
         "|---|---:|---:|---:|",
     ]
+    if REC:
+        lines[0] = "# E1 Rec"
+        if clustered:
+            pd.DataFrame(clustered).to_csv(folder / "user_bootstrap.csv", index=False)
     for k, m in table.items():
+        if REC and k.startswith("official_"):
+            continue
         lines.append(
             "|" + k + "|" + "|".join(f"{x:.5f}" for x in m.mean().iloc[:3]) + "|"
         )
-    (folder / "E1_Search_Report.md").write_text(
+    if REC:
+        lines.extend(
+            [
+                "",
+                "## 官方口径复算",
+                "",
+                "|模型|NDCG@10|MRR@10|MAP@10|",
+                "|---|---:|---:|---:|",
+            ]
+        )
+        for k, m in table.items():
+            if k.startswith("official_"):
+                lines.append(
+                    "|"
+                    + k
+                    + "|"
+                    + "|".join(f"{x:.5f}" for x in m.mean().iloc[:3])
+                    + "|"
+                )
+        ref = folder.parents[1] / "e1-search/search-dual-1215"
+        if (ref / "summary.csv").exists():
+            search = pd.read_csv(ref / "summary.csv")
+            lines.extend(
+                [
+                    "",
+                    "## Search 与 Rec 对照",
+                    "",
+                    "Search H1 未通过，2028 种子的增益为负。Rec 的 DCN 显式屏蔽无逐条时间戳的历史点击列表，保留官方伪 Query。",
+                    "",
+                    "|模型|Search NDCG@10|Rec NDCG@10|",
+                    "|---|---:|---:|",
+                ]
+            )
+            for k in ("cross", "dcn", "tree_2026", "mlp", "attention"):
+                x = search[(search.model == k) & search.scope.isin(["full", "mean"])]
+                lines.append(
+                    f"|{k}|{x.iloc[0]['NDCG@10']:.5f}|{table[k]['NDCG@10'].mean():.5f}|"
+                )
+            pd.concat(
+                [
+                    pd.read_csv(ref / "slices.csv").assign(scene="Search"),
+                    pd.DataFrame(buckets).assign(scene="Rec"),
+                ]
+            ).to_csv(folder / "scene_slices.csv", index=False)
+    (folder / ("E1_Rec_Report.md" if REC else "E1_Search_Report.md")).write_text(
         "\n\n".join(lines[:5]) + "\n" + "\n".join(lines[5:]) + "\n"
     )
+
+
+def cluster_ci(delta, users, n):
+    _, idx = np.unique(users, return_inverse=True)
+    size = np.bincount(idx)
+    sums = np.zeros((len(size), delta.shape[1]))
+    np.add.at(sums, idx, delta)
+    rng = np.random.default_rng(2026)
+    samples = []
+    for i in range(0, n, 64):
+        draw = rng.integers(len(size), size=(min(n - i, 64), len(size)))
+        samples.append(sums[draw].sum(1) / size[draw].sum(1)[:, None])
+    return np.quantile(np.vstack(samples), [0.025, 0.975], axis=0)

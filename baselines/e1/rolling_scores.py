@@ -1,6 +1,7 @@
 """One isolated subprocess per fold and upstream model."""
 
 import json
+from scene import SCENE, REC, REQUEST, RESULTS
 import os
 import sys
 from pathlib import Path
@@ -39,10 +40,10 @@ def worker(out, fold, model):
     args = SimpleNamespace(
         output=directory / model,
         data=data,
-        scene="search",
+        scene=SCENE,
         model=model,
         models=Path(os.environ["QILIN_MODELS"]),
-        smoke=fold == "smoke",
+        smoke=fold.startswith("smoke"),
         resumable_vlm=False,
         stop_after_updates=0,
         features=directory / "vectors",
@@ -52,18 +53,27 @@ def worker(out, fold, model):
     if model == "vectors":
         run.encode(args)
         return
-    train = load_qilin(str(data), "search_train").select(plan["fit"])
-    test = load_qilin(str(data), "search_" + split).select(plan["predict"])
-    if list(test["search_idx"]) != df.search_idx.drop_duplicates().tolist():
+    train = load_qilin(str(data), SCENE + "_train").select(plan["fit"])
+    test = load_qilin(str(data), SCENE + "_" + split).select(plan["predict"])
+    if list(test[REQUEST]) != df.groupby("qid")[REQUEST].first().tolist():
         raise ValueError("row alignment")
-    if "search_results" in test.column_names:
-        test = test.remove_columns("search_results")
-    test = test.add_column("search_results", df.groupby("qid").pid.agg(list).tolist())
+    if RESULTS in test.column_names:
+        test = test.remove_columns(RESULTS)
+    test = test.add_column(RESULTS, df.groupby("qid").pid.agg(list).tolist())
+
+    if REC and model == "dcn":
+
+        def mask(d):
+            return d.remove_columns("recent_clicked_note_idxs").add_column(
+                "recent_clicked_note_idxs", [[] for _ in range(len(d))]
+            )
+
+        train, test = mask(train), mask(test)
 
     def load(root, key):
-        if key == "search_train":
+        if key == SCENE + "_train":
             return train
-        if key == "search_test":
+        if key == SCENE + "_test":
             return test
         return load_qilin(root, key)
 
@@ -82,7 +92,7 @@ def worker(out, fold, model):
 
         def vector(self, item):
             return factory.text_vector(
-                "search_" + split, item["_qilin_row"], item["query"]
+                SCENE + "_" + split, item["_qilin_row"], item["query"]
             )
 
         factory.DCNTestDataProcessor.get_question_embedding = vector
