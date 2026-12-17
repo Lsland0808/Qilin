@@ -85,7 +85,7 @@ class Encoder:
         return result
 
 
-def shard(path, part, encoder):
+def shard(path, part, encoder, cache=None):
     ids = part.note_idx.to_numpy()
     if path.exists():
         with np.load(path) as z:
@@ -95,19 +95,28 @@ def shard(path, part, encoder):
             validate(x, status)
             return x, status
     x = np.zeros((len(ids), 3584), np.float16)
-    status = []
+    status = np.full(len(ids), "ok", dtype="<U16")
+    if cache is not None:
+        rows = part.search_row.to_numpy()
+        hit = rows >= 0
+        x[hit] = cache[rows[hit]]
+        validate(x[hit], status[hit])
+        todo = np.flatnonzero(~hit)
+    else:
+        todo = np.arange(len(ids))
     with ThreadPoolExecutor(4) as pool:
-        for start in range(0, len(ids), 16):
-            loaded = list(pool.map(read_image, part.path.iloc[start : start + 16]))
-            status.extend(reason for _, reason in loaded)
+        for start in range(0, len(todo), 16):
+            batch = todo[start : start + 16]
+            loaded = list(pool.map(read_image, part.path.iloc[batch]))
+            status[batch] = [reason for _, reason in loaded]
             indices = [j for j, (im, _) in enumerate(loaded) if im is not None]
             if indices:
                 block = encoder.encode([loaded[j][0] for j in indices])
                 for j, v in zip(indices, block):
                     if np.isfinite(v).all() and np.any(v):
-                        x[start + j] = v
+                        x[batch[j]] = v
                     else:
-                        status[start + j] = "invalid_vector"
+                        status[batch[j]] = "invalid_vector"
     status = np.asarray(status)
     validate(x, status)
     tmp = path.with_suffix(".tmp.npz")
@@ -116,10 +125,16 @@ def shard(path, part, encoder):
     return x, status
 
 
-def main(out):
+def main(out, rec=False):
     space(out)
     print("preflight", time.ctime())
-    pages, notes, meta = prepare()
+    cache = None
+    if rec:
+        from rec_visual import prepare_rec
+
+        pages, notes, meta, cache = prepare_rec()
+    else:
+        pages, notes, meta = prepare()
     manifest = out / "manifest.json"
     if manifest.exists() and json.loads(manifest.read_text()) != meta:
         raise ValueError("incompatible cache")
@@ -131,13 +146,24 @@ def main(out):
     np.save(out / "white_image.npy", white[0])
     smoke = notes.sample(512, random_state=2026)
     path = out / "smoke.npz"
-    x, status = shard(path, smoke, encoder)
+    x, status = shard(path, smoke, encoder, cache)
     if not np.array_equal(shard(path, smoke, None)[0], x):
         raise ValueError("resume")
     if (status == "ok").sum() < 8 or "empty" not in status:
         raise ValueError("smoke coverage")
     for j in np.flatnonzero(status == "ok")[:8]:
         cosine(x[j : j + 1], encoder.encode([read_image(smoke.path.iloc[j])[0]]))
+    if rec:
+        hit = smoke.search_row.to_numpy() >= 0
+        for group in [hit, ~hit]:
+            idx = np.flatnonzero(group & (status == "ok"))
+            if not len(idx):
+                raise ValueError("reuse/new smoke coverage")
+            j = idx[0]
+            cosine(x[j : j + 1], encoder.encode([read_image(smoke.path.iloc[j])[0]]))
+        if not np.array_equal(x[hit], cache[smoke.search_row.to_numpy()[hit]]):
+            raise ValueError("cache mismatch")
+        print("smoke reused", hit.sum())
     broken = out / "smoke-corrupt.bin"
     broken.write_bytes(b"invalid")
     if read_image(broken)[1] != "decode":
@@ -150,10 +176,23 @@ def main(out):
     )
     reasons = []
     streak = 0
+    started = time.monotonic()
     for start in range(0, len(notes), 2048):
         space(out)
         part = notes.iloc[start : start + 2048]
-        x, status = shard(out / f"part-{start:07}.npz", part, encoder)
+        x, status = shard(out / f"part-{start:07}.npz", part, encoder, cache)
+        if rec:
+            rows = part.search_row.to_numpy()
+            if not np.array_equal(x[rows >= 0], cache[rows[rows >= 0]]):
+                raise ValueError("resumed cache mismatch")
+            print(
+                "shard",
+                start,
+                "new",
+                sum((rows < 0) & (status == "ok")),
+                "elapsed",
+                round(time.monotonic() - started, 2),
+            )
         for reason in status:
             if reason == "empty":
                 continue
@@ -188,7 +227,7 @@ if __name__ == "__main__":
     out = Path(sys.argv[1])
     if not (out / "vision.done").exists():
         try:
-            main(out)
+            main(out, sys.argv[2:] == ["--rec"])
         except Exception as exc:
             atomic(out / "status.json", dict(state="failed", reason=str(exc)))
             raise

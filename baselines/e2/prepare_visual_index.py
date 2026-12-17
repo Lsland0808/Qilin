@@ -41,22 +41,7 @@ def prepare():
         or pages.candidate_id.duplicated().any()
     ):
         raise ValueError("Search pages")
-    wanted = set(pages.pid)
-    parts = []
-    files = sorted((data / "datasets/notes").glob("*.parquet"))
-    for file in files:
-        for batch in pq.ParquetFile(file).iter_batches(
-            32768, columns=["note_idx", "image_path"]
-        ):
-            df = batch.to_pandas()
-            parts.append(df[df.note_idx.isin(wanted)].copy())
-    notes = pd.concat(parts).sort_values("note_idx").reset_index(drop=True)
-    if set(notes.note_idx) != wanted or len(notes) != len(wanted):
-        raise ValueError("notes join")
-    notes["path"] = notes.pop("image_path").map(
-        lambda x: x[0] if x is not None and len(x) else ""
-    )
-    notes["row"] = notes.index
+    notes = lookup(pages, False)
     h = hashlib.sha256()
     for f in [
         source,
@@ -81,3 +66,23 @@ def prepare():
         exposures=len(pages),
     )
     return pages, notes, manifest
+
+
+def lookup(pages, rec):
+    wanted = set(pages.pid)
+    parts = []
+    files = sorted((data / "datasets/notes").glob("*.parquet"))
+    for file in files:
+        for batch in pq.ParquetFile(file).iter_batches(
+            32768, columns=["note_idx", "image_path"] + (["note_type"] if rec else [])
+        ):
+            df = batch.to_pandas()
+            parts.append(df[df.note_idx.isin(wanted)].copy())
+    notes = pd.concat(parts).sort_values("note_idx").reset_index(drop=True)
+    if set(notes.note_idx) != wanted or len(notes) != len(wanted):
+        raise ValueError("notes join")
+    notes["path"] = notes.pop("image_path").map(
+        lambda x: x[0] if x is not None and len(x) else ""
+    )
+    notes["row"] = notes.index
+    return notes
