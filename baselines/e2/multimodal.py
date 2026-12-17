@@ -246,7 +246,7 @@ def verify(model, args):
 
 
 def fit(data, kind, seed, dest, smoke=False):
-    dest.mkdir(exist_ok=True)
+    dest.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(seed)
     torch.cuda.reset_peak_memory_stats()
     start = time.monotonic()

@@ -44,3 +44,15 @@ class TestMM(unittest.TestCase):
             self.assertTrue(
                 all(torch.isfinite(p.grad).all() for p in model.parameters())
             )
+
+    def test_new_smoke_path(self):
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from multimodal import fit
+        with tempfile.TemporaryDirectory() as root:
+            dest=Path(root)/'smoke'/'E2-1-2026'
+            with patch('torch.cuda.reset_peak_memory_stats',side_effect=RuntimeError('device check')):
+                with self.assertRaisesRegex(RuntimeError,'device check'):
+                    fit(None,1,2026,dest,True)
+            self.assertTrue(dest.is_dir())
