@@ -1,4 +1,4 @@
-"""Search-only E2. Candidate rows follow the immutable E1 pages table."""
+"""Search and Rec E2. Candidate rows follow the immutable E1 pages table."""
 
 import json, sys, time, os, subprocess, traceback
 from pathlib import Path
@@ -11,10 +11,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "e1"))
 from models.mlp import MLP, listnet
 from evaluate import score, QRELS, METRICS
 from report import bootstrap
+from scene import REC
 
 ROOT = Path("/root/lixuanlin/project1/runs")
 E1 = ROOT / "e1-search/search-dual-1215"
 VIS = ROOT / "e2-vision/search-qwen2vl-v1"
+if REC:
+    from rec_queue import E1, VIS, FOLDS
+PREFIX = "E2-R" if REC else "E2-"
+SCENE_NAME = "Rec" if REC else "Search"
 SEEDS = [2026, 2027, 2028]
 RATES = [0, 0.1, 0.3, 0.5]
 CFG = dict(
@@ -37,7 +42,7 @@ def save(path, obj):
 
 
 class Fusion(MLP):
-    def __init__(self, d, kind):
+    def __init__(self, d, kind, ordered=REC):
         super().__init__(d)
         self.kind = kind
         if kind >= 2:
@@ -49,14 +54,17 @@ class Fusion(MLP):
             self.gate = nn.Sequential(nn.Linear(128, 1), nn.Sigmoid())
         if kind >= 5:
             self.page = nn.MultiheadAttention(64, 4, batch_first=True)
-        if kind == 6:
+        if kind >= 6:
+            self.position = nn.Embedding(10, 64) if ordered else None
             self.project = nn.Linear(768, 64)
             self.user = nn.MultiheadAttention(64, 4, batch_first=True)
 
     def forward(self, x, mask, base, v, valid, white, hist, hmask):
         h = self.encoder(x)
-        if self.kind == 6:
+        if self.kind >= 6:
             k = self.project(hist)
+            if self.position is not None:
+                k = k + self.position.weight[: k.shape[1]]
             empty = hmask.all(1)
             safe = hmask.clone()
             safe[empty, 0] = False
@@ -97,8 +105,25 @@ def past(train, pages):
     return ids
 
 
+def shuffled(history, qids, seed):
+    vectors, mask = history
+    order = np.tile(np.arange(mask.shape[1]), (len(mask), 1))
+    for i, n in enumerate((~mask).sum(1).cpu().numpy()):
+        if n > 1:
+            order[i, :n] = np.random.default_rng([seed, int(qids[i])]).permutation(n)
+    idx = torch.as_tensor(order, device=vectors.device)
+    return vectors.gather(1, idx.unsqueeze(-1).expand_as(vectors)), mask
+
+
 def histories(pages, smoke):
     raw = pd.read_parquet(E1 / "train.parquet")
+    if REC:
+        check(
+            raw[["user", "start", "end", "pid", "y"]].notna().all().all()
+            and raw.start.le(raw.end).all()
+            and pages.start.notna().all(),
+            "unverified history times",
+        )
     ids = past(raw, pages)
     result = np.zeros((*ids.shape, 768), np.float32)
     for fold, g in pages.groupby("fold"):
@@ -120,12 +145,18 @@ class Data:
         )
         df = pd.read_parquet(E1 / "pages.parquet")
         check(
-            len(df) == 592701
+            len(df) == (883175 if REC else 592701)
             and df.candidate_id.is_unique
             and df.qid.is_monotonic_increasing,
             "pages",
         )
         plan = json.loads((E1 / "coverage.json").read_text())["folds"]
+        if REC:
+            check(
+                set(df.fold) == set(FOLDS)
+                and np.isfinite(df[["cross", "dcn", "base"]]).all().all(),
+                "Rec folds/scores",
+            )
         for f, g in df.groupby("fold"):
             check(
                 plan[f]["max_fit"] < g.start.min()
@@ -146,7 +177,11 @@ class Data:
             "time",
         )
         self.testdf = df[df.fold.str.startswith("T")]
-        check(len(self.test) == 6192 and len(self.testdf) == 128191, "test coverage")
+        check(
+            (len(self.test), len(self.testdf))
+            == ((11115, 179401) if REC else (6192, 128191)),
+            "test coverage",
+        )
         truth = pd.read_csv(QRELS)
         check(
             np.array_equal(
@@ -159,11 +194,26 @@ class Data:
         )
         index = pd.read_parquet(VIS / "note_index.parquet").set_index("note_idx")
         rows = index.row.loc[df.pid].to_numpy(dtype=np.int64)
-        check(np.array_equal(np.unique(rows), np.arange(492839)), "mapping")
+        count = 450989 if REC else 492839
+        check(
+            index.index.is_unique
+            and len(index) == count
+            and np.array_equal(np.unique(rows), np.arange(count)),
+            "mapping",
+        )
         valid = np.load(VIS / "visual_mask.npy")
-        check(np.array_equal(valid[rows], df.cover), "mask")
+        if REC:
+            check(
+                valid.dtype == np.bool_
+                and np.array_equal(valid, index.sort_values("row").valid),
+                "visual mask",
+            )
+            self.testdf = self.testdf.copy()
+            self.testdf["cover"] = valid[rows[df.fold.str.startswith("T").to_numpy()]]
+        else:
+            check(np.array_equal(valid[rows], df.cover), "mask")
         visual = np.load(VIS / "visual_features.npy", mmap_mode="r")
-        check(visual.shape == (492839, 3584), "shape")
+        check(visual.shape == (count, 3584) and visual.dtype == np.float16, "shape")
         self.v = torch.tensor(np.asarray(visual), device="cuda")
         for block in self.v.split(8192):
             check(torch.isfinite(block).all().item(), "visual nan")
@@ -235,6 +285,12 @@ def verify(model, args):
     order = torch.randperm(scores.shape[1], device=scores.device)
     other = [a[:, order] if i < 5 else a for i, a in enumerate(args)]
     torch.testing.assert_close(model(*other), scores[:, order], atol=3e-5, rtol=1e-4)
+    if model.kind >= 6:
+        empty = list(args)
+        empty[-1] = torch.ones_like(args[-1])
+        original = model(*empty)
+        empty[-2] = torch.zeros_like(args[-2])
+        torch.testing.assert_close(original, model(*empty))
     if model.kind >= 3:
         blank = list(args)
         blank[4] = torch.zeros_like(args[4])
@@ -356,8 +412,11 @@ def summarize(test, out, kinds, seeds, smoke=False):
     base = pd.read_parquet(E1 / "tree_2026/predictions.parquet").set_index(
         "candidate_id"
     )
+    check(
+        base.index.is_unique and (smoke or len(base) == len(test)), "baseline coverage"
+    )
     ref = score(test, base.score.loc[test.candidate_id].values)
-    summary = [dict(model="E2-0", seed="E1", **ref.mean().to_dict())]
+    summary = [dict(model=PREFIX + "0", seed="E1", **ref.mean().to_dict())]
     tables = {0: ref}
     latency = []
     robust = []
@@ -377,8 +436,14 @@ def summarize(test, out, kinds, seeds, smoke=False):
             content=g.note_type.apply(lambda a: ",".join(map(str, sorted(set(a))))),
         )
     )
+    if "history_length" in test:
+        bucket["history_length"] = pd.cut(
+            g.history_length.first(),
+            [-1, 0, 3, 6, 10],
+            labels=["0", "1-3", "4-6", "7-10"],
+        )
     for kind in kinds:
-        name = f"E2-{kind}"
+        name = f"{PREFIX}{kind}"
         values = []
         for seed in seeds:
             dest = out / f"{name}-{seed}"
@@ -403,6 +468,9 @@ def summarize(test, out, kinds, seeds, smoke=False):
                     summary.append(row)
         tables[kind] = sum(values) / len(values)
         summary.append(dict(model=name, seed="mean", **tables[kind].mean().to_dict()))
+        if REC:
+            std = pd.DataFrame([v.mean() for v in values]).std(ddof=0)
+            summary.append(dict(model=name, seed="std", **std.to_dict()))
         for right in sorted({0, 1, kind - 1} - {kind}):
             delta = (tables[kind] - tables[right]).to_numpy()
             low, high = bootstrap(delta, 20 if smoke else 10000)
@@ -410,7 +478,7 @@ def summarize(test, out, kinds, seeds, smoke=False):
                 pairs.append(
                     dict(
                         model=name,
-                        reference=f"E2-{right}",
+                        reference=f"{PREFIX}{right}",
                         metric=metric,
                         delta=d,
                         low=l,
@@ -422,7 +490,7 @@ def summarize(test, out, kinds, seeds, smoke=False):
             for label, part in table.groupby(bucket[col], observed=True):
                 slices.append(
                     dict(
-                        model=f"E2-{kind}",
+                        model=f"{PREFIX}{kind}",
                         field=col,
                         bucket=label,
                         count=len(part),
@@ -438,16 +506,20 @@ def summarize(test, out, kinds, seeds, smoke=False):
     ]:
         pd.DataFrame(rows).to_csv(out / (filename + ".csv"), index=False)
     lines = [
-        "# Search E2 多模态重排",
+        f"# {SCENE_NAME} E2 多模态重排",
         f"共 {len(ref)} 个请求，{len(test)} 个候选。多种子先逐请求平均，再配对重采样。",
-        "E2-0 为 E1 LambdaMART。E2-1 至 6 依次为无视觉、白图、显式屏蔽、门控、页内注意力和历史交叉注意力。",
-        "延迟单位为毫秒，包含缓存特征读取、单请求推理和排序。E2-0 仅复用预测。",
+        (
+            "E2-R0 为 E1 LambdaMART。R1–R7 依次为无视觉、白图、显式屏蔽、门控、页内注意力、有序历史与同窗口乱序历史。"
+            if REC
+            else "E2-0 为 E1 LambdaMART。E2-1 至 6 依次为无视觉、白图、显式屏蔽、门控、页内注意力和历史交叉注意力。"
+        ),
+        f"延迟单位为毫秒，包含缓存特征读取、单请求推理和排序。{PREFIX}0 仅复用预测。",
         "|模型|NDCG@10|MRR@10|MAP@10|",
         "|---|---:|---:|---:|",
     ]
     for k, m in tables.items():
         lines.append(
-            f"|E2-{k}|" + "|".join(f"{v:.6f}" for v in m.mean().values[:3]) + "|"
+            f"|{PREFIX}{k}|" + "|".join(f"{v:.6f}" for v in m.mean().values[:3]) + "|"
         )
     for p in pairs:
         if p["metric"] == "NDCG@10":
@@ -456,13 +528,42 @@ def summarize(test, out, kinds, seeds, smoke=False):
             )
     if 6 not in kinds:
         lines.append("历史组暂停，原因见 history.json。")
-    (out / "E2_Search_Report.md").write_text("\n".join(lines) + "\n")
+    if REC:
+        lines.append("\n## H2 分项判断（NDCG@10，逐项 95% 区间）")
+        for left, right, label in [
+            (3, 1, "视觉"),
+            (3, 2, "缺图屏蔽"),
+            (4, 3, "门控"),
+            (5, 4, "候选交互"),
+            (6, 5, "历史"),
+            (7, 6, "打乱历史"),
+        ]:
+            for pair in pairs:
+                if (pair["model"], pair["reference"], pair["metric"]) == (
+                    PREFIX + str(left),
+                    PREFIX + str(right),
+                    "NDCG@10",
+                ):
+                    result = (
+                        "提升"
+                        if pair["low"] > 0
+                        else "下降" if pair["high"] < 0 else "证据不足"
+                    )
+                    lines.append(f"- {label}（R{left} 相对 R{right}）{result}。")
+    (out / f"E2_{SCENE_NAME}_Report.md").write_text("\n".join(lines) + "\n")
 
 
 def main(out):
     def stage(name):
         print(time.ctime(), name, flush=True)
-        save(out / "status.json", dict(stage=name, time=time.time()))
+        save(
+            out / "status.json",
+            dict(
+                stage=name,
+                time=time.time(),
+                state="completed" if name == "completed" else "running",
+            ),
+        )
 
     stage("preflight")
     check(
@@ -481,36 +582,62 @@ def main(out):
         check(json.loads(file.read_text()) == manifest, "changed inputs")
     save(file, manifest)
     data = Data()
-    kinds = list(range(1, 7))
+    kinds = list(range(1, 8 if REC else 7))
     stage("history")
     try:
         hist, mask = histories(data.pages, False)
+        if REC:
+            data.testdf["history_length"] = np.repeat(
+                (~mask[data.test]).sum(1), data.sizes[data.test]
+            )
         history = tuple(torch.as_tensor(x, device="cuda") for x in (hist, mask))
         save(
             out / "history.json",
             dict(
                 available=int((~mask.all(1)).sum()),
                 requests=len(mask),
-                source="search_train.end < request.start",
+                source=(
+                    "recommendation_train.end < request.start"
+                    if REC
+                    else "search_train.end < request.start"
+                ),
+                test_available=int((~mask[data.test].all(1)).sum()),
             ),
         )
     except (FileNotFoundError, ValueError, KeyError) as exc:
-        kinds.remove(6)
+        kinds = list(range(1, 6))
         save(out / "history.json", dict(paused=str(exc)))
     for smoke in (True, False):
         folder = out / "smoke" if smoke else out
+        if REC and not smoke:
+            stage("E2-R0")
+            baseline = pd.read_parquet(E1 / "tree_2026/predictions.parquet").set_index(
+                "candidate_id", verify_integrity=True
+            )
+            check(len(baseline) == len(data.testdf), "baseline coverage")
+            save(
+                out / "baseline.json",
+                score(data.testdf, baseline.score.loc[data.testdf.candidate_id].values)
+                .mean()
+                .to_dict(),
+            )
         seeds = SEEDS[:1] if smoke else SEEDS
         for seed in seeds:
             for k in kinds:
-                dest = folder / f"E2-{k}-{seed}"
+                dest = folder / f"{PREFIX}{k}-{seed}"
                 if all(
                     (dest / p).exists()
                     for p in ["metrics.json", "predictions.parquet", "best.pt"]
+                    + (["complete"] if REC else [])
                 ):
                     continue
                 stage(str(dest.relative_to(out)))
-                data.history = history if k == 6 else None
+                data.history = history if k >= 6 else None
+                if k == 7:
+                    data.history = shuffled(history, data.pages.qid.to_numpy(), seed)
                 fit(data, k, seed, dest, smoke)
+                if REC:
+                    (dest / "complete").touch()
         stage("smoke-report" if smoke else "report")
         test = (
             data.testdf.iloc[: data.sizes[data.test[:32]].sum()]
