@@ -103,7 +103,7 @@ def prepare(scene):
                 dict(
                     qid=int(qid),
                     scene="推荐" if rec else "搜索",
-                    query=q["query"] or "",
+                    query="" if pd.isna(q["query"]) else q["query"],
                     pid=pids,
                     hist=hist,
                     up=up.tolist(),
