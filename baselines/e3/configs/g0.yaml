@@ -1,0 +1,1 @@
+{"seed":2026,"input":4096,"long":8192,"output":64,"query":128,"history":256,"title":32,"body":64,"beam":1,"batch":1,"dtype":"fp16","per_shard":100}
