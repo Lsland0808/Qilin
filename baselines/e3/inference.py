@@ -51,7 +51,14 @@ class Engine:
             if time.perf_counter() - start >= limit:
                 return "timeout"
             out = self.model(
-                input_ids=x, past_key_values=kv, use_cache=True, logits_to_keep=1
+                **(
+                    self.prefill(x)
+                    if kv is None and hasattr(self, "prefill")
+                    else {"input_ids": x}
+                ),
+                past_key_values=kv,
+                use_cache=True,
+                logits_to_keep=1,
             )
             kv = out.past_key_values
             logits = out.logits[0, -1]

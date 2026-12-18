@@ -51,7 +51,7 @@ def recent(users, user, start):
     return pids[max(0, n - 10) : n][::-1].tolist()
 
 
-def prepare(scene):
+def prepare(scene, training=False):
     rec = scene == "rec"
     raw = "recommendation" if rec else "search"
     key = "request_idx" if rec else "search_idx"
@@ -80,7 +80,12 @@ def prepare(scene):
     users = histories(pd.read_parquet(root / "train.parquet"))
     sets = []
     wanted = set()
-    for split, frame in [("train", val), ("test", test)]:
+    splits = [("train", val), ("test", test)]
+    if training:
+        train = df[df.fold.isin(list("BCD")) & df.n.gt(0)]
+        assert train.end.max() < val.start.min()
+        splits.append(("train", train))
+    for split, frame in splits:
         queries = pd.concat(
             [
                 pd.read_parquet(f, columns=[key, "query"])
@@ -111,6 +116,8 @@ def prepare(scene):
                     instances=g.candidate_id.tolist(),
                 )
             )
+            if training and len(sets) == 2:
+                pages[-1]["click"] = g.y.astype(int).tolist()
         sets.append(pages)
     notes = {}
     ids = np.array(list(wanted))
@@ -128,6 +135,8 @@ def prepare(scene):
     h = hashlib.sha256()
     for item in [*sets[0], *sets[1], *notes.items()]:
         h.update(json.dumps(item, ensure_ascii=False).encode())
+    if training:
+        return sets, notes, df, dict(upstream=best, validation=upstream)
     return (
         sets[0],
         sets[1],
