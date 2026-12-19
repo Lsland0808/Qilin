@@ -19,7 +19,7 @@ def table(frame, rows):
     return score(frame, np.concatenate([-np.argsort(r["order"]) for r in rows]))
 
 
-def report(scene, d, kind, extra=()):
+def report(scene, d, kind, extra=(), *, references=None):
     from pathlib import Path
 
     df = pd.read_parquet(E1[scene] / "pages.parquet")
@@ -42,7 +42,7 @@ def report(scene, d, kind, extra=()):
         )
     config = json.loads((d / "config.json").read_text())
     make_report(scene, d, test, pages, results, config["g0"])
-    tag = "G1" if kind == "g1" else "G2-" + kind
+    tag = kind if references is not None else "G1" if kind == "g1" else "G2-" + kind
     for file in ["summary", "paired_bootstrap"]:
         path = d / (file + ".csv")
         path.write_text(path.read_text().replace("G0-4", tag))
@@ -51,7 +51,9 @@ def report(scene, d, kind, extra=()):
     summary = pd.read_csv(d / "summary.csv")
     primary = table(test, results["main"])
     refs = {"G0": ROOT / "e3-g0/qwen25-3b-v1" / scene / "main"}
-    if kind != "g1":
+    if references is not None:
+        refs.update(references)
+    elif kind != "g1":
         refs.update(
             G1=d.parents[2] / "g1-search" / d.name / "test",
             continued=d.parents[1] / "continued" / d.name / "test",
